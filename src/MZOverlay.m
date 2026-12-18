@@ -69,6 +69,12 @@ UIWindow *MZOverlayWindowIfCreated(void)
 @property (nonatomic, strong) UIButton *writeBtn;
 @property (nonatomic, strong) UIButton *freezeBtn;
 @property (nonatomic, strong) UIButton *unfreezeBtn;
+@property (nonatomic, strong) UITextField *minField;
+@property (nonatomic, strong) UITextField *maxField;
+@property (nonatomic, strong) UITextView *savedView;
+@property (nonatomic, strong) UITextField *savedAddrField;
+@property (nonatomic, strong) UITextField *savedNameField;
+@property (nonatomic, strong) UITextField *savedIdxField;
 @property (nonatomic, strong) UITextView *logView;
 @property (nonatomic, strong) MZMemoryScanner *scanner;
 
@@ -290,7 +296,7 @@ UIWindow *MZOverlayWindowIfCreated(void)
 
     // Header
     UILabel *title = [UILabel new];
-    title.text = @"Matreshka Mod 1.2";
+    title.text = @"Matreshka Mod 2.0";
     title.font = [UIFont boldSystemFontOfSize:15];
     title.textColor = UIColor.whiteColor;
     UIButton *close = [self buttonWithTitle:@"×" action:@selector(onTogglePanel)];
@@ -387,9 +393,44 @@ UIWindow *MZOverlayWindowIfCreated(void)
     self.unfreezeBtn = [self buttonWithTitle:@"Разморозить всё" action:@selector(onUnfreezeAll)];
     [stack addArrangedSubview:[self row:@[self.freezeBtn, self.unfreezeBtn] equal:YES]];
 
+    // Unknown value search
+    self.minField = [self fieldWithPlaceholder:@"Мин (пусто = -∞)"];
+    self.maxField = [self fieldWithPlaceholder:@"Макс (пусто = +∞)"];
+    [stack addArrangedSubview:[self row:@[self.minField, self.maxField] equal:YES]];
+
+    [stack addArrangedSubview:[self row:@[[self buttonWithTitle:@"Снимок" action:@selector(onSnapshot)],
+                                            [self buttonWithTitle:@"Изменилось" action:@selector(onFilterChanged)],
+                                            [self buttonWithTitle:@"Увелич." action:@selector(onFilterIncreased)]] equal:YES]];
+    [stack addArrangedSubview:[self row:@[[self buttonWithTitle:@"Уменьш." action:@selector(onFilterDecreased)],
+                                            [self buttonWithTitle:@"Не изм." action:@selector(onFilterUnchanged)],
+                                            [self buttonWithTitle:@"Равно" action:@selector(onFilterEqual)]] equal:YES]];
+    [stack addArrangedSubview:[self row:@[[self buttonWithTitle:@"Записать всем" action:@selector(onWriteAll)],
+                                            [self buttonWithTitle:@"❄ Заморозить все" action:@selector(onFreezeAll)]] equal:YES]];
+
+    // Saved addresses
+    [stack addArrangedSubview:[self sectionLabel:@"СОХРАНЁННЫЕ АДРЕСА (I32/default тип сверху)"]];
+    self.savedAddrField = [self fieldWithPlaceholder:@"0x… / N+0x… / M+0x…"];
+    self.savedNameField = [self fieldWithPlaceholder:@"Имя"];
+    [self.savedNameField.widthAnchor constraintEqualToConstant:72].active = YES;
+    [stack addArrangedSubview:[self row:@[self.savedAddrField, self.savedNameField,
+                                            [self buttonWithTitle:@"＋" action:@selector(onAddSaved)]] equal:NO]];
+    self.savedView = [self textViewWithHeight:70];
+    [stack addArrangedSubview:self.savedView];
+    self.savedIdxField = [self fieldWithPlaceholder:@"№"];
+    [self.savedIdxField.widthAnchor constraintEqualToConstant:44].active = YES;
+    [stack addArrangedSubview:[self row:@[self.savedIdxField,
+                                            [self buttonWithTitle:@"Записать" action:@selector(onSavedWrite)],
+                                            [self buttonWithTitle:@"❄" action:@selector(onSavedFreeze)],
+                                            [self buttonWithTitle:@"✕" action:@selector(onSavedDelete)]] equal:YES]];
+
+    // Game section
+    [stack addArrangedSubview:[self sectionLabel:@"ИГРА"]];
+
     // Log
     [stack addArrangedSubview:[self sectionLabel:@"ЛОГ"]];
-    [stack addArrangedSubview:[self buttonWithTitle:@"Диагностика iOS (в лог)" action:@selector(onDiag)]];
+    [stack addArrangedSubview:[self row:@[[self buttonWithTitle:@"Диагностика iOS" action:@selector(onDiag)],
+                                            [self buttonWithTitle:@"Диагностика игры" action:@selector(onGameDiag)]] equal:YES]];
+    [stack addArrangedSubview:[self buttonWithTitle:@"Сброс файлов игры (перекачает заново)" action:@selector(onResetGameFiles)]];
     self.logView = [self textViewWithHeight:70];
     [stack addArrangedSubview:self.logView];
 }
@@ -435,10 +476,13 @@ UIWindow *MZOverlayWindowIfCreated(void)
 
 - (void)refreshMemory
 {
-    self.memCountLabel.text = [NSString stringWithFormat:@"Найдено: %lu • Заморожено: %lu",
-                               (unsigned long)self.scanner.resultCount, (unsigned long)self.scanner.frozenCount];
+    self.memCountLabel.text = [NSString stringWithFormat:@"Найдено: %lu • Сохранено: %lu • Заморожено: %lu",
+                               (unsigned long)self.scanner.resultCount, (unsigned long)self.scanner.savedCount,
+                               (unsigned long)self.scanner.frozenCount];
     NSArray<NSString *> *lines = [self.scanner resultLinesWithLimit:150];
     self.memResultsView.text = lines.count ? [lines componentsJoinedByString:@"\n"] : @"—";
+    NSArray<NSString *> *slines = [self.scanner savedLinesWithLimit:50];
+    self.savedView.text = slines.count ? [slines componentsJoinedByString:@"\n"] : @"—";
 }
 
 - (void)refreshLog
@@ -609,6 +653,160 @@ UIWindow *MZOverlayWindowIfCreated(void)
     [self.scanner unfreezeAll];
     MZLog(@"память: заморозка снята");
     [self refreshMemory];
+}
+
+#pragma mark - Actions: unknown value / batch
+
+- (void)runSnapshot
+{
+    if (_scanning) return;
+    _scanning = YES;
+    NSString *mn = [self.minField.text copy] ?: @"";
+    NSString *mx = [self.maxField.text copy] ?: @"";
+    MZValueType t = (MZValueType)self.typeSegment.selectedSegmentIndex;
+    MZMemoryScanner *sc = self.scanner;
+    self.memCountLabel.text = @"Снимок…";
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSUInteger n = [sc snapshotMinText:mn maxText:mx type:t];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_scanning = NO;
+            if (n == NSNotFound) MZLog(@"память: снимок — неверный диапазон/значение");
+            [self refreshMemory];
+        });
+    });
+}
+
+- (void)runFilter:(MZDiffMode)mode
+{
+    if (_scanning) return;
+    if (self.scanner.resultCount == 0 && self.scanner.savedCount == 0) {
+        MZLog(@"память: сначала «Поиск» или «Снимок»");
+        return;
+    }
+    _scanning = YES;
+    NSString *txt = [self.memValueField.text copy] ?: @"";
+    MZMemoryScanner *sc = self.scanner;
+    self.memCountLabel.text = @"Фильтр…";
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSUInteger n = [sc filterSnapshotMode:mode text:txt];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_scanning = NO;
+            if (n == NSNotFound) MZLog(@"память: «%@» — не число для выбранного типа", txt);
+            [self refreshMemory];
+        });
+    });
+}
+
+- (void)onSnapshot { [self runSnapshot]; }
+- (void)onFilterChanged { [self runFilter:MZDiffModeChanged]; }
+- (void)onFilterUnchanged { [self runFilter:MZDiffModeUnchanged]; }
+- (void)onFilterIncreased { [self runFilter:MZDiffModeIncreased]; }
+- (void)onFilterDecreased { [self runFilter:MZDiffModeDecreased]; }
+- (void)onFilterEqual { [self runFilter:MZDiffModeEqual]; }
+
+- (void)onWriteAll
+{
+    [self.view endEditing:YES];
+    NSUInteger n = [self.scanner writeTextToAll:self.writeValueField.text];
+    MZLog(@"память: записано всем — %lu", (unsigned long)n);
+    [self refreshMemory];
+}
+
+- (void)onFreezeAll
+{
+    [self.view endEditing:YES];
+    NSUInteger n = [self.scanner freezeAllWithText:self.writeValueField.text];
+    MZLog(@"память: заморожено — %lu", (unsigned long)n);
+    [self refreshMemory];
+}
+
+#pragma mark - Actions: saved addresses
+
+- (void)onAddSaved
+{
+    [self.view endEditing:YES];
+    NSString *spec = self.savedAddrField.text;
+    NSString *name = self.savedNameField.text;
+    MZValueType t = (MZValueType)self.typeSegment.selectedSegmentIndex;
+    BOOL ok = [self.scanner addSavedSpec:spec name:name type:t];
+    if (!ok) MZLog(@"память: адрес «%@» не разобран (0x…/N+0x…/M+0x…)", spec);
+    self.savedAddrField.text = @"";
+    [self refreshMemory];
+}
+
+- (void)onSavedWrite
+{
+    [self.view endEditing:YES];
+    NSInteger idx = [self.savedIdxField.text integerValue];
+    BOOL ok = [self.scanner writeText:self.writeValueField.text toSavedIndex:idx];
+    MZLog(@"память: запись сохр. №%ld → %@", (long)idx, ok ? @"ok" : @"ошибка");
+    [self refreshMemory];
+}
+
+- (void)onSavedFreeze
+{
+    [self.view endEditing:YES];
+    NSInteger idx = [self.savedIdxField.text integerValue];
+    NSString *txt = [self.writeValueField.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    BOOL ok = [self.scanner freezeSavedIndex:idx text:(txt.length ? txt : nil) enabled:YES];
+    MZLog(@"память: заморозка сохр. №%ld → %@", (long)idx, ok ? @"ok" : @"ошибка");
+    [self refreshMemory];
+}
+
+- (void)onSavedDelete
+{
+    [self.view endEditing:YES];
+    NSInteger idx = [self.savedIdxField.text integerValue];
+    BOOL ok = [self.scanner removeSavedIndex:idx];
+    MZLog(@"память: удалён сохр. №%ld → %@", (long)idx, ok ? @"ok" : @"ошибка");
+    [self refreshMemory];
+}
+
+#pragma mark - Actions: game
+
+- (void)onGameDiag
+{
+    [self.view endEditing:YES];
+    NSArray *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *doc = docs.firstObject ?: @"";
+    NSString *filesDir = [doc stringByAppendingPathComponent:@"files"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSDictionary *attrs = [fm attributesOfFileSystemForPath:doc error:nil];
+    unsigned long long freeB = [attrs[NSFileSystemFreeSize] unsignedLongLongValue];
+    NSArray *items = [fm contentsOfDirectoryAtPath:filesDir error:nil];
+    MZLog(@"игра: свободно %.2f ГБ; files: %@", (double)freeB / (1024.0 * 1024.0 * 1024.0),
+          items.count ? [items componentsJoinedByString:@","] : @"НЕТ КАТАЛОГА");
+    NSString *logPath = [filesDir stringByAppendingPathComponent:@"matreshka_log.txt"];
+    NSData *d = [NSData dataWithContentsOfFile:logPath];
+    if (d.length) {
+        NSUInteger len = MIN(d.length, (NSUInteger)1800);
+        NSData *tail = [d subdataWithRange:NSMakeRange(d.length - len, len)];
+        NSString *s = [[NSString alloc] initWithData:tail encoding:NSUTF8StringEncoding];
+        if (!s) s = [[NSString alloc] initWithData:tail encoding:NSISOLatin1StringEncoding];
+        MZLog(@"лог игры:\n%@", s ?: @"?");
+    } else {
+        MZLog(@"лог игры не найден: %@", logPath);
+    }
+    [self refreshLog];
+}
+
+- (void)onResetGameFiles
+{
+    [self.view endEditing:YES];
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Сброс файлов игры"
+                                                             message:@"Удалить Documents/files и скачать ресурсы заново (~1.4 ГБ)? Нужно ≥3 ГБ свободного места."
+                                                      preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) ws = self;
+    [a addAction:[UIAlertAction actionWithTitle:@"Удалить" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *act) {
+        NSArray *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+        NSString *filesDir = [docs.firstObject stringByAppendingPathComponent:@"files"];
+        NSError *err = nil;
+        BOOL ok = [NSFileManager.defaultManager removeItemAtPath:filesDir error:&err];
+        MZLog(@"сброс файлов: %@ (%@)", ok ? @"удалено" : @"ошибка", err.localizedDescription ?: filesDir);
+        [ws refreshLog];
+    }]];
+    [self presentViewController:a animated:YES completion:nil];
 }
 
 #pragma mark - UITextFieldDelegate

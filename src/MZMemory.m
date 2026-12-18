@@ -8,6 +8,8 @@
 #import <errno.h>
 #import <math.h>
 #import <dlfcn.h>
+#import <float.h>
+#import <mach-o/dyld.h>
 
 typedef kern_return_t (*MZVMRegionFn)(vm_map_t target_task, uint64_t *address, uint64_t *size,
                                      vm_region_flavor_t flavor, vm_region_info_t info,
@@ -140,8 +142,95 @@ static BOOL MZWriteBuffer(uint64_t addr, const void *bytes, size_t len)
     return kr == KERN_SUCCESS;
 }
 
+static const NSUInteger kMZMaxSnapshot = 1500000;
+
+static BOOL MZReadValue(uint64_t addr, size_t elem, uint8_t *buf)
+{
+    vm_size_t got = 0;
+    return vm_read_overwrite(mach_task_self(), (vm_address_t)addr, elem, (vm_address_t)buf, &got) == KERN_SUCCESS
+        && got == elem;
+}
+
+static BOOL MZEncodeValue(NSString *text, MZValueType type, uint8_t *buf, size_t elem)
+{
+    int64_t iv = 0;
+    double dv = 0.0;
+    if (!MZParseNumber(text, type, &iv, &dv)) return NO;
+    memset(buf, 0, 8);
+    switch (type) {
+        case MZValueTypeI32: { int32_t v = (int32_t)iv; memcpy(buf, &v, 4); break; }
+        case MZValueTypeI64: { int64_t v = iv; memcpy(buf, &v, 8); break; }
+        case MZValueTypeF32: { float v = (float)dv; memcpy(buf, &v, 4); break; }
+        default: { double v = dv; memcpy(buf, &v, 8); break; }
+    }
+    (void)elem;
+    return YES;
+}
+
+static double MZValueNumber(const uint8_t *p, MZValueType type)
+{
+    switch (type) {
+        case MZValueTypeI32: { int32_t x; memcpy(&x, p, 4); return (double)x; }
+        case MZValueTypeI64: { int64_t x; memcpy(&x, p, 8); return (double)x; }
+        case MZValueTypeF32: { float x; memcpy(&x, p, 4); return (double)x; }
+        default: { double x; memcpy(&x, p, 8); return x; }
+    }
+}
+
+static BOOL MZValuesEqual(const uint8_t *a, const uint8_t *b, MZValueType type)
+{
+    switch (type) {
+        case MZValueTypeI32: case MZValueTypeI64:
+            return memcmp(a, b, MZSizeForType(type)) == 0;
+        case MZValueTypeF32:
+            return fabsf(*(const float *)a - *(const float *)b) <= 1e-6f;
+        default:
+            return fabs(*(const double *)a - *(const double *)b) <= 1e-9;
+    }
+}
+
+static uint64_t MZImageBaseContaining(const char *needle)
+{
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (name && needle && strstr(name, needle)) {
+            return (uint64_t)(uintptr_t)_dyld_get_image_header(i);
+        }
+    }
+    return 0;
+}
+
+static BOOL MZResolveAddressSpec(NSString *spec, uint64_t *outAddr)
+{
+    NSString *s = [spec stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (s.length == 0) return NO;
+    uint64_t base = 0;
+    NSString *hexPart = s;
+    if ([s hasPrefix:@"N+"] || [s hasPrefix:@"n+"]) {
+        base = MZImageBaseContaining("Native.framework");
+        hexPart = [s substringFromIndex:2];
+    } else if ([s hasPrefix:@"M+"] || [s hasPrefix:@"m+"]) {
+        base = (uint64_t)(uintptr_t)_dyld_get_image_header(0);
+        hexPart = [s substringFromIndex:2];
+    }
+    if (base == 0 && ([s hasPrefix:@"N+"] || [s hasPrefix:@"n+"] || [s hasPrefix:@"M+"] || [s hasPrefix:@"m+"])) {
+        return NO;
+    }
+    const char *c = hexPart.UTF8String;
+    char *end = NULL;
+    errno = 0;
+    unsigned long long off = strtoull(c, &end, 0);
+    if (end == c || *end != '\0' || errno == ERANGE) return NO;
+    *outAddr = base + (uint64_t)off;
+    return *outAddr != 0;
+}
+
 @implementation MZMemoryScanner {
     NSMutableData *_addresses;
+    NSMutableData *_snapAddrs;
+    NSMutableData *_snapVals;
+    NSMutableArray<NSMutableDictionary *> *_saved;
     NSMutableArray<NSMutableDictionary *> *_frozen;
     dispatch_source_t _freezeTimer;
     MZValueType _type;
@@ -152,8 +241,12 @@ static BOOL MZWriteBuffer(uint64_t addr, const void *bytes, size_t len)
     self = [super init];
     if (self) {
         _addresses = [NSMutableData data];
+        _snapAddrs = [NSMutableData data];
+        _snapVals = [NSMutableData data];
+        _saved = [NSMutableArray array];
         _frozen = [NSMutableArray array];
         _type = MZValueTypeI32;
+        [self loadSaved];
     }
     return self;
 }
@@ -162,11 +255,15 @@ static BOOL MZWriteBuffer(uint64_t addr, const void *bytes, size_t len)
 
 - (NSUInteger)resultCount { return _addresses.length / sizeof(uint64_t); }
 
+- (NSUInteger)savedCount { return _saved.count; }
+
 - (NSUInteger)frozenCount { return _frozen.count; }
 
 - (void)reset
 {
     _addresses = [NSMutableData data];
+    _snapAddrs = [NSMutableData data];
+    _snapVals = [NSMutableData data];
 }
 
 - (NSUInteger)searchInitialText:(NSString *)text type:(MZValueType)type
@@ -381,6 +478,305 @@ static BOOL MZWriteBuffer(uint64_t addr, const void *bytes, size_t len)
 - (BOOL)unfreezeAll
 {
     [_frozen removeAllObjects];
+    return YES;
+}
+
+#pragma mark - Unknown-value search
+
+- (NSUInteger)snapshotMinText:(NSString *)minText maxText:(NSString *)maxText type:(MZValueType)type
+{
+    double lo = -DBL_MAX, hi = DBL_MAX;
+    NSString *mn = [minText stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *mx = [maxText stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (mn.length) {
+        int64_t iv = 0; double dv = 0;
+        if (type == MZValueTypeI32 || type == MZValueTypeI64) {
+            if (!MZParseNumber(mn, type, &iv, &dv)) return NSNotFound;
+            lo = (double)iv;
+        } else {
+            if (!MZParseNumber(mn, type, &iv, &dv)) return NSNotFound;
+            lo = dv;
+        }
+    }
+    if (mx.length) {
+        int64_t iv = 0; double dv = 0;
+        if (type == MZValueTypeI32 || type == MZValueTypeI64) {
+            if (!MZParseNumber(mx, type, &iv, &dv)) return NSNotFound;
+            hi = (double)iv;
+        } else {
+            if (!MZParseNumber(mx, type, &iv, &dv)) return NSNotFound;
+            hi = dv;
+        }
+    }
+    if (lo > hi) return NSNotFound;
+
+    NSDate *started = [NSDate date];
+    _type = type;
+    size_t elem = MZSizeForType(type);
+    NSMutableData *snapA = [NSMutableData data];
+    NSMutableData *snapV = [NSMutableData data];
+    uint8_t *buf = (uint8_t *)malloc(kMZChunkSize);
+    if (!buf) return 0;
+
+    MZVMRegionFn regionFn = MZVMRegionFunction();
+    if (!regionFn) {
+        free(buf);
+        return 0;
+    }
+    uint64_t addr = 0;
+    BOOL hitCap = NO;
+    for (;;) {
+        uint64_t size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object = MACH_PORT_NULL;
+        kern_return_t kr = regionFn(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+                                    (vm_region_info_t)&info, &count, &object);
+        if (kr != KERN_SUCCESS || size == 0) break;
+        BOOL rw = (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE);
+        if (rw && size <= kMZMaxRegionSize) {
+            uint64_t a = addr;
+            uint64_t end = a + size;
+            while (a < end && !hitCap) {
+                uint64_t remain = (end - a) / elem * elem;
+                if (remain < elem) break;
+                size_t chunk = (size_t)(remain < kMZChunkSize ? remain : kMZChunkSize);
+                vm_size_t outSize = 0;
+                if (vm_read_overwrite(mach_task_self(), (vm_address_t)a, chunk,
+                                      (vm_address_t)buf, &outSize) == KERN_SUCCESS && outSize >= elem) {
+                    size_t n = outSize / elem;
+                    for (size_t i = 0; i < n; i++) {
+                        const uint8_t *p = buf + i * elem;
+                        double v = MZValueNumber(p, type);
+                        if (isnan(v) || isinf(v)) continue;
+                        if (v < lo || v > hi) continue;
+                        uint64_t hit = a + i * elem;
+                        [snapA appendBytes:&hit length:sizeof(hit)];
+                        [snapV appendBytes:p length:elem];
+                        if (snapA.length / sizeof(uint64_t) >= kMZMaxSnapshot) { hitCap = YES; break; }
+                    }
+                }
+                a += chunk;
+            }
+        }
+        addr += size;
+    }
+    free(buf);
+    _snapAddrs = snapA;
+    _snapVals = snapV;
+    _addresses = [snapA mutableCopy];
+    NSTimeInterval took = -[started timeIntervalSinceNow];
+    MZLog(@"память: снимок %@..%@ (%@) → %lu за %.2f с%@", mn.length ? mn : @"-∞", mx.length ? mx : @"+∞",
+          type == MZValueTypeI64 ? @"I64" : (type == MZValueTypeF32 ? @"F32" : (type == MZValueTypeF64 ? @"F64" : @"I32")),
+          (unsigned long)self.resultCount, took, hitCap ? @" (лимит)" : @"");
+    return self.resultCount;
+}
+
+- (NSUInteger)filterSnapshotMode:(MZDiffMode)mode text:(NSString *)text
+{
+    size_t elem = MZSizeForType(_type);
+    NSUInteger n = _snapAddrs.length / sizeof(uint64_t);
+    if (n == 0) return 0;
+    int64_t eiv = 0; double edv = 0.0;
+    if (mode == MZDiffModeEqual) {
+        if (!MZParseNumber(text, _type, &eiv, &edv)) return NSNotFound;
+    }
+    const uint64_t *addrs = (const uint64_t *)_snapAddrs.bytes;
+    const uint8_t *vals = (const uint8_t *)_snapVals.bytes;
+    NSMutableData *keepA = [NSMutableData data];
+    NSMutableData *keepV = [NSMutableData data];
+    uint8_t cur[8];
+    for (NSUInteger i = 0; i < n; i++) {
+        if (!MZReadValue(addrs[i], elem, cur)) continue;
+        const uint8_t *old = vals + i * elem;
+        double ov = MZValueNumber(old, _type);
+        double cv = MZValueNumber(cur, _type);
+        BOOL match = NO;
+        switch (mode) {
+            case MZDiffModeChanged: match = !MZValuesEqual(old, cur, _type); break;
+            case MZDiffModeUnchanged: match = MZValuesEqual(old, cur, _type); break;
+            case MZDiffModeIncreased: match = cv > ov; break;
+            case MZDiffModeDecreased: match = cv < ov; break;
+            default: match = MZMatchBytes(cur, _type, eiv, edv); break;
+        }
+        if (match) {
+            uint64_t hit = addrs[i];
+            [keepA appendBytes:&hit length:sizeof(hit)];
+            [keepV appendBytes:cur length:elem];
+        }
+    }
+    _snapAddrs = keepA;
+    _snapVals = keepV;
+    _addresses = [keepA mutableCopy];
+    const char *names[] = {"изменилось", "не изменилось", "увеличилось", "уменьшилось", "равно"};
+    MZLog(@"память: фильтр «%s» → %lu", names[mode >= 0 && mode <= 4 ? mode : 0], (unsigned long)self.resultCount);
+    return self.resultCount;
+}
+
+#pragma mark - Batch write / freeze
+
+- (NSUInteger)writeTextToAll:(NSString *)text
+{
+    size_t elem = MZSizeForType(_type);
+    uint8_t buf[8];
+    if (!MZEncodeValue(text, _type, buf, elem)) return 0;
+    NSUInteger n = self.resultCount;
+    NSUInteger lim = n < 5000 ? n : 5000;
+    const uint64_t *addrs = (const uint64_t *)_addresses.bytes;
+    NSUInteger ok = 0;
+    for (NSUInteger i = 0; i < lim; i++) {
+        if (MZWriteBuffer(addrs[i], buf, elem)) ok++;
+    }
+    MZLog(@"память: записать всем (%@) → %lu/%lu", text, (unsigned long)ok, (unsigned long)lim);
+    return ok;
+}
+
+- (void)addFrozenAddr:(uint64_t)a data:(NSData *)d
+{
+    for (NSInteger i = (NSInteger)_frozen.count - 1; i >= 0; i--) {
+        if ([_frozen[(NSUInteger)i][@"addr"] unsignedLongLongValue] == a) [_frozen removeObjectAtIndex:(NSUInteger)i];
+    }
+    NSMutableDictionary *entry = [NSMutableDictionary dictionary];
+    entry[@"addr"] = @(a);
+    entry[@"data"] = d;
+    [_frozen addObject:entry];
+    [self ensureFreezeTimer];
+}
+
+- (NSUInteger)freezeAllWithText:(NSString *)text
+{
+    size_t elem = MZSizeForType(_type);
+    NSString *trimmed = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    uint8_t fixed[8];
+    BOOL useFixed = NO;
+    if (trimmed.length) {
+        if (!MZEncodeValue(trimmed, _type, fixed, elem)) return 0;
+        useFixed = YES;
+    }
+    NSUInteger n = self.resultCount;
+    NSUInteger lim = n < 2000 ? n : 2000;
+    const uint64_t *addrs = (const uint64_t *)_addresses.bytes;
+    NSUInteger ok = 0;
+    for (NSUInteger i = 0; i < lim; i++) {
+        uint8_t tmp[8];
+        if (useFixed) {
+            memcpy(tmp, fixed, elem);
+        } else if (!MZReadValue(addrs[i], elem, tmp)) {
+            continue;
+        }
+        [self addFrozenAddr:addrs[i] data:[NSData dataWithBytes:tmp length:elem]];
+        ok++;
+    }
+    MZLog(@"память: заморозить все → %lu", (unsigned long)ok);
+    return ok;
+}
+
+#pragma mark - Saved addresses
+
+- (void)loadSaved
+{
+    NSArray *arr = [[NSUserDefaults standardUserDefaults] arrayForKey:@"mz.saved"];
+    for (NSDictionary *d in arr) {
+        if (![d isKindOfClass:NSDictionary.class]) continue;
+        NSString *spec = d[@"spec"];
+        NSString *name = d[@"name"] ?: @"";
+        NSInteger t = [d[@"type"] integerValue];
+        uint64_t a = 0;
+        if (spec && MZResolveAddressSpec(spec, &a)) {
+            NSMutableDictionary *e = [NSMutableDictionary dictionary];
+            e[@"addr"] = @(a);
+            e[@"type"] = @(t);
+            e[@"name"] = name;
+            e[@"spec"] = spec;
+            [_saved addObject:e];
+        }
+    }
+}
+
+- (void)persistSaved
+{
+    NSMutableArray *arr = [NSMutableArray array];
+    for (NSDictionary *e in _saved) {
+        [arr addObject:@{@"spec": e[@"spec"] ?: @"", @"name": e[@"name"] ?: @"", @"type": e[@"type"] ?: @0}];
+    }
+    [[NSUserDefaults standardUserDefaults] setObject:arr forKey:@"mz.saved"];
+}
+
+- (BOOL)addSavedSpec:(NSString *)spec name:(NSString *)name type:(MZValueType)type
+{
+    uint64_t a = 0;
+    if (!MZResolveAddressSpec(spec, &a)) return NO;
+    NSMutableDictionary *e = [NSMutableDictionary dictionary];
+    e[@"addr"] = @(a);
+    e[@"type"] = @(type);
+    e[@"name"] = name.length ? name : @"—";
+    e[@"spec"] = [spec stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    [_saved addObject:e];
+    [self persistSaved];
+    MZLog(@"память: сохранён адрес %@ (%@) = %#llx", e[@"name"], e[@"spec"], (unsigned long long)a);
+    return YES;
+}
+
+- (NSArray<NSString *> *)savedLinesWithLimit:(NSUInteger)limit
+{
+    NSUInteger n = _saved.count;
+    NSUInteger m = n < limit ? n : limit;
+    NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:m];
+    for (NSUInteger i = 0; i < m; i++) {
+        NSDictionary *e = _saved[i];
+        uint64_t a = [e[@"addr"] unsignedLongLongValue];
+        MZValueType t = (MZValueType)[e[@"type"] integerValue];
+        size_t elem = MZSizeForType(t);
+        uint8_t tmp[8];
+        NSString *val = @"?";
+        if (MZReadValue(a, elem, tmp)) val = MZFormatValue(tmp, t);
+        static const char *tn[] = {"I32", "F32", "I64", "F64"};
+        [out addObject:[NSString stringWithFormat:@"%lu) %@ [%s] %#llx = %@", (unsigned long)(i + 1),
+                        e[@"name"], tn[t >= 0 && t <= 3 ? t : 0], (unsigned long long)a, val]];
+    }
+    return out;
+}
+
+- (BOOL)writeText:(NSString *)text toSavedIndex:(NSInteger)idx
+{
+    if (idx < 1 || (NSUInteger)idx > _saved.count) return NO;
+    NSDictionary *e = _saved[(NSUInteger)(idx - 1)];
+    MZValueType t = (MZValueType)[e[@"type"] integerValue];
+    size_t elem = MZSizeForType(t);
+    uint8_t buf[8];
+    if (!MZEncodeValue(text, t, buf, elem)) return NO;
+    return MZWriteBuffer([e[@"addr"] unsignedLongLongValue], buf, elem);
+}
+
+- (BOOL)freezeSavedIndex:(NSInteger)idx text:(NSString *)text enabled:(BOOL)enabled
+{
+    if (idx < 1 || (NSUInteger)idx > _saved.count) return NO;
+    NSDictionary *e = _saved[(NSUInteger)(idx - 1)];
+    uint64_t a = [e[@"addr"] unsignedLongLongValue];
+    if (!enabled) {
+        for (NSInteger i = (NSInteger)_frozen.count - 1; i >= 0; i--) {
+            if ([_frozen[(NSUInteger)i][@"addr"] unsignedLongLongValue] == a) [_frozen removeObjectAtIndex:(NSUInteger)i];
+        }
+        return YES;
+    }
+    MZValueType t = (MZValueType)[e[@"type"] integerValue];
+    size_t elem = MZSizeForType(t);
+    uint8_t tmp[8];
+    NSString *trimmed = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (trimmed.length == 0) {
+        if (!MZReadValue(a, elem, tmp)) return NO;
+    } else if (!MZEncodeValue(trimmed, t, tmp, elem)) {
+        return NO;
+    }
+    [self addFrozenAddr:a data:[NSData dataWithBytes:tmp length:elem]];
+    return YES;
+}
+
+- (BOOL)removeSavedIndex:(NSInteger)idx
+{
+    if (idx < 1 || (NSUInteger)idx > _saved.count) return NO;
+    [_saved removeObjectAtIndex:(NSUInteger)(idx - 1)];
+    [self persistSaved];
     return YES;
 }
 
