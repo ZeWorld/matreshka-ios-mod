@@ -1,0 +1,55 @@
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile MatreshkaMod.dylib
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "SDK: $SDK"
+          xcodebuild -version || true
+          mkdir -p build
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -miphoneos-version-min=15.6 \
+            -fobjc-arc -fobjc-exceptions -O2 -g0 \
+            -isysroot "$SDK" \
+            -dynamiclib \
+            -framework UIKit -framework Foundation -framework QuartzCore \
+            -install_name @executable_path/Frameworks/MatreshkaMod.dylib \
+            -o build/MatreshkaMod.dylib \
+            src/MZLog.m src/MZTouch.m src/MZMemory.m src/MZMacro.m src/MZOverlay.m src/MZEntry.m
+          file build/MatreshkaMod.dylib
+          ls -l build/MatreshkaMod.dylib
+          otool -D build/MatreshkaMod.dylib
+          otool -L build/MatreshkaMod.dylib
+          nm -gU build/MatreshkaMod.dylib | head -40 || true
+          cd build && zip -9 MatreshkaMod-dylib.zip MatreshkaMod.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MatreshkaMod
+          path: |
+            build/MatreshkaMod.dylib
+            build/MatreshkaMod-dylib.zip
+
+      - name: Publish to release "latest"
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: latest
+          prerelease: true
+          files: |
+            build/MatreshkaMod.dylib
+            build/MatreshkaMod-dylib.zip
