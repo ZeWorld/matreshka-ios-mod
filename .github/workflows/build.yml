@@ -19,6 +19,10 @@ jobs:
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           echo "SDK: $SDK"
           xcodebuild -version || true
+          echo '--- region symbols in SDK tbd ---'
+          for sym in _mach_vm_region _vm_region_64 _vm_region _mach_vm_region_recurse; do
+            echo -n "$sym: "; grep -c "$sym\b" "$SDK/usr/lib/system/libsystem_kernel.tbd" || true
+          done
           mkdir -p build
           xcrun --sdk iphoneos clang \
             -arch arm64 \
@@ -26,7 +30,7 @@ jobs:
             -fobjc-arc -fobjc-exceptions -O2 -g0 \
             -isysroot "$SDK" \
             -dynamiclib \
-            -framework UIKit -framework Foundation -framework QuartzCore \
+            -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
             -install_name @executable_path/Frameworks/MatreshkaMod.dylib \
             -o build/MatreshkaMod.dylib \
             src/MZLog.m src/MZTouch.m src/MZMemory.m src/MZMacro.m src/MZOverlay.m src/MZEntry.m

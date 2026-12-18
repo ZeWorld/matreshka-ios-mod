@@ -7,6 +7,29 @@
 #import <stdlib.h>
 #import <errno.h>
 #import <math.h>
+#import <dlfcn.h>
+
+typedef kern_return_t (*MZVMRegionFn)(vm_map_t target_task, uint64_t *address, uint64_t *size,
+                                     vm_region_flavor_t flavor, vm_region_info_t info,
+                                     mach_msg_type_number_t *info_cnt, mach_port_t *object_name);
+
+static MZVMRegionFn gVMRegionFn = NULL;
+static BOOL gVMRegionResolved = NO;
+
+static MZVMRegionFn MZVMRegionFunction(void)
+{
+    if (gVMRegionResolved) return gVMRegionFn;
+    gVMRegionResolved = YES;
+    const char *names[] = {"mach_vm_region", "vm_region_64", "vm_region"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        void *sym = dlsym(RTLD_DEFAULT, names[i]);
+        if (sym) {
+            gVMRegionFn = (MZVMRegionFn)sym;
+            break;
+        }
+    }
+    return gVMRegionFn;
+}
 
 static const NSUInteger kMZMaxResults = 60000;
 static const size_t kMZChunkSize = 4u * 1024u * 1024u;
@@ -160,19 +183,25 @@ static BOOL MZWriteBuffer(uint64_t addr, const void *bytes, size_t len)
     if (!buf) return 0;
     NSUInteger maxBytes = kMZMaxResults * sizeof(uint64_t);
 
-    vm_address_t addr = 0;
+    MZVMRegionFn regionFn = MZVMRegionFunction();
+    if (!regionFn) {
+        free(buf);
+        MZLog(@"память: в процессе нет vm_region/mach_vm_region — сканирование недоступно");
+        return 0;
+    }
+    uint64_t addr = 0;
     for (;;) {
-        vm_size_t size = 0;
+        uint64_t size = 0;
         vm_region_basic_info_data_64_t info;
         mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
         mach_port_t object = MACH_PORT_NULL;
-        kern_return_t kr = vm_region(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
-                                     (vm_region_info_t)&info, &count, &object);
+        kern_return_t kr = regionFn(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+                                    (vm_region_info_t)&info, &count, &object);
         if (kr != KERN_SUCCESS || size == 0) break;
 
         BOOL rw = (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE);
         if (rw && size <= kMZMaxRegionSize) {
-            uint64_t a = (uint64_t)addr;
+            uint64_t a = addr;
             uint64_t end = a + size;
             while (a < end && found.length < maxBytes) {
                 uint64_t remain = (end - a) / elem * elem;

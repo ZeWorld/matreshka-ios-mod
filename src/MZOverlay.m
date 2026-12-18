@@ -437,7 +437,7 @@ UIWindow *MZOverlayWindowIfCreated(void)
 {
     CGPoint t = [g translationInView:self.view];
     self.fab.center = CGPointMake(self.fab.center.x + t.x, self.fab.center.y + t.y);
-    [g setTranslation:CGPointZero inView:self.view];
+    [g setTranslation:CGPointMake(0, 0) inView:self.view];
     [self clampFab];
 }
 
