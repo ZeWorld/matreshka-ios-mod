@@ -55,6 +55,7 @@ UIWindow *MZOverlayWindowIfCreated(void)
 @property (nonatomic, strong) UIButton *clearBtn;
 @property (nonatomic, strong) UITextField *intervalField;
 @property (nonatomic, strong) UISwitch *loopSwitch;
+@property (nonatomic, strong) UISwitch *jitterSwitch;
 @property (nonatomic, strong) UITextView *macroView;
 @property (nonatomic, strong) UITextField *memValueField;
 @property (nonatomic, strong) UISegmentedControl *typeSegment;
@@ -289,7 +290,7 @@ UIWindow *MZOverlayWindowIfCreated(void)
 
     // Header
     UILabel *title = [UILabel new];
-    title.text = @"Matreshka Mod 1.1";
+    title.text = @"Matreshka Mod 1.2";
     title.font = [UIFont boldSystemFontOfSize:15];
     title.textColor = UIColor.whiteColor;
     UIButton *close = [self buttonWithTitle:@"×" action:@selector(onTogglePanel)];
@@ -327,7 +328,15 @@ UIWindow *MZOverlayWindowIfCreated(void)
 
     self.loopSwitch = [UISwitch new];
     [self.loopSwitch addTarget:self action:@selector(onLoopChanged) forControlEvents:UIControlEventValueChanged];
-    [stack addArrangedSubview:[self row:@[intLabel, self.intervalField, loopLabel, self.loopSwitch] equal:NO]];
+    [stack addArrangedSubview:[self row:@[intLabel, self.intervalField] equal:NO]];
+
+    UILabel *jitLabel = [UILabel new];
+    jitLabel.text = @"Джиттер";
+    jitLabel.font = [UIFont systemFontOfSize:11];
+    jitLabel.textColor = [UIColor colorWithWhite:1 alpha:0.8];
+    self.jitterSwitch = [UISwitch new];
+    [self.jitterSwitch addTarget:self action:@selector(onJitterChanged) forControlEvents:UIControlEventValueChanged];
+    [stack addArrangedSubview:[self row:@[loopLabel, self.loopSwitch, jitLabel, self.jitterSwitch] equal:NO]];
 
     self.macroView = [self textViewWithHeight:64];
     [stack addArrangedSubview:self.macroView];
@@ -380,6 +389,7 @@ UIWindow *MZOverlayWindowIfCreated(void)
 
     // Log
     [stack addArrangedSubview:[self sectionLabel:@"ЛОГ"]];
+    [stack addArrangedSubview:[self buttonWithTitle:@"Диагностика iOS (в лог)" action:@selector(onDiag)]];
     self.logView = [self textViewWithHeight:70];
     [stack addArrangedSubview:self.logView];
 }
@@ -420,6 +430,7 @@ UIWindow *MZOverlayWindowIfCreated(void)
         self.intervalField.text = [NSString stringWithFormat:@"%.2f", m.interval];
     }
     self.loopSwitch.on = m.loop;
+    self.jitterSwitch.on = m.jitter;
 }
 
 - (void)refreshMemory
@@ -512,6 +523,18 @@ UIWindow *MZOverlayWindowIfCreated(void)
 - (void)onLoopChanged
 {
     MZMacroEngine.shared.loop = self.loopSwitch.on;
+}
+
+- (void)onJitterChanged
+{
+    MZMacroEngine.shared.jitter = self.jitterSwitch.on;
+}
+
+- (void)onDiag
+{
+    MZLog(@"diagnostics: %@", [MZTouchEngine diagnostics]);
+    MZLog(@"%@", [MZTouchEngine selectorDump]);
+    [self refreshLog];
 }
 
 #pragma mark - Actions: memory

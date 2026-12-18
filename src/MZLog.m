@@ -1,4 +1,9 @@
 #import "MZLog.h"
+#import <fcntl.h>
+#import <unistd.h>
+#import <signal.h>
+#import <string.h>
+#import <stdio.h>
 
 NSString *const MZLogDidChangeNotification = @"MZLogDidChangeNotification";
 
@@ -46,4 +51,58 @@ NSString *MZLogRecentText(void)
     NSString *text = [gLines componentsJoinedByString:@"\n"];
     [gLock unlock];
     return text.length ? text : @"(пусто)";
+}
+
+#pragma mark - Crash report (кеш последнего падения)
+
+static char gMZCrashPath[1024] = {0};
+
+static NSString *MZCrashPathString(void)
+{
+    return [NSTemporaryDirectory() stringByAppendingPathComponent:@"mz_crash.txt"];
+}
+
+static void MZSignalHandler(int sig)
+{
+    int fd = open(gMZCrashPath, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (fd >= 0) {
+        char buf[64];
+        int n = snprintf(buf, sizeof(buf), "SIGNAL %d\n", sig);
+        if (n > 0) write(fd, buf, (size_t)n);
+        close(fd);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void MZUncaughtExceptionHandler(NSException *exception)
+{
+    NSMutableString *s = [NSMutableString string];
+    [s appendFormat:@"EXCEPTION %@: %@\n", exception.name, exception.reason];
+    for (NSString *line in exception.callStackSymbols) [s appendFormat:@"%@\n", line];
+    [s writeToFile:MZCrashPathString() atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+void MZInstallCrashHandlers(void)
+{
+    const char *p = [MZCrashPathString() fileSystemRepresentation];
+    strncpy(gMZCrashPath, p, sizeof(gMZCrashPath) - 1);
+    NSSetUncaughtExceptionHandler(&MZUncaughtExceptionHandler);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = MZSignalHandler;
+    sigemptyset(&sa.sa_mask);
+    int sigs[] = {SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTRAP};
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) sigaction(sigs[i], &sa, NULL);
+}
+
+void MZCrashReportOnLaunch(void)
+{
+    NSString *path = MZCrashPathString();
+    NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    if (text.length == 0) return;
+    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+        if (line.length) MZLog(@"КРАШ: %@", line);
+    }
 }

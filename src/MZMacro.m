@@ -8,6 +8,7 @@ NSString *const MZMacroDidChangeNotification = @"MZMacroDidChangeNotification";
 static NSString *const kMZPointsKey = @"mz.macro.points";
 static NSString *const kMZIntervalKey = @"mz.macro.interval";
 static NSString *const kMZLoopKey = @"mz.macro.loop";
+static NSString *const kMZJitterKey = @"mz.macro.jitter";
 static const NSUInteger kMZMaxPoints = 400;
 
 @implementation MZMacroEngine {
@@ -44,6 +45,7 @@ static const NSUInteger kMZMaxPoints = 400;
         double iv = [ud doubleForKey:kMZIntervalKey];
         _interval = iv > 0.01 ? iv : 0.3;
         _loop = [ud objectForKey:kMZLoopKey] ? [ud boolForKey:kMZLoopKey] : YES;
+        _jitter = [ud objectForKey:kMZJitterKey] ? [ud boolForKey:kMZJitterKey] : NO;
     }
     return self;
 }
@@ -65,6 +67,12 @@ static const NSUInteger kMZMaxPoints = 400;
 {
     _loop = loop;
     [NSUserDefaults.standardUserDefaults setBool:loop forKey:kMZLoopKey];
+}
+
+- (void)setJitter:(BOOL)jitter
+{
+    _jitter = jitter;
+    [NSUserDefaults.standardUserDefaults setBool:jitter forKey:kMZJitterKey];
 }
 
 - (void)persist
@@ -168,6 +176,11 @@ static const NSUInteger kMZMaxPoints = 400;
         if (!s || !s->_playing) return;
         s->_playIndex++;
         double gap = s.interval;
+        if (s.jitter) {
+            double k = 0.7 + (double)arc4random_uniform(601) / 1000.0; // 0.70 .. 1.30
+            gap *= k;
+            if (gap < 0.02) gap = 0.02;
+        }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(gap * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             [s playCurrentPoint];

@@ -36,12 +36,14 @@ static void MZTryInstall(NSInteger attempt)
 
 __attribute__((constructor)) static void MZEntryPoint(void)
 {
+    MZInstallCrashHandlers();
     dispatch_async(dispatch_get_main_queue(), ^{
         Method m = class_getInstanceMethod(UIApplication.class, @selector(sendEvent:));
         if (m && !gOrigSendEvent) {
             gOrigSendEvent = method_setImplementation(m, (IMP)MZSendEventHook);
         }
         MZLog(@"dylib загружен; %@", [MZTouchEngine diagnostics]);
+        MZCrashReportOnLaunch();
         MZTryInstall(0);
     });
 }

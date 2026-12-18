@@ -31,7 +31,6 @@ static MZSetIntFn gSetIntValue = NULL;
 static BOOL gSymbolsResolved = NO;
 static BOOL gSymbolsOK = NO;
 
-static const uint32_t kMZEventTypeDigitizer = 11;
 static const uint32_t kMZFieldIsDisplayIntegrated = (11u << 16) | 25u;
 
 static void MZResolveSymbols(void)
@@ -119,12 +118,17 @@ static void MZAttachHIDEvent(UITouch *touch)
     CFRelease((CFTypeRef)he);
 }
 
-static void MZDispatchTouches(NSArray<UITouch *> *touches)
+/// Returns NO (without sending anything) if the runtime cannot accept synthesized touches.
+static BOOL MZDispatchTouches(NSArray<UITouch *> *touches)
 {
     UIApplication *app = UIApplication.sharedApplication;
-    if (![app respondsToSelector:@selector(_touchesEvent)]) return;
+    if (!app || ![app respondsToSelector:@selector(_touchesEvent)]) return NO;
     UIEvent *event = [app _touchesEvent];
-    if ([event respondsToSelector:@selector(_clearTouches)]) [event _clearTouches];
+    if (!event) return NO;
+    // _clearTouches / _addTouch live on the private UITouchesEvent subclass, not on UIEvent itself.
+    if (![event respondsToSelector:NSSelectorFromString(@"_clearTouches")]) return NO;
+    if (![event respondsToSelector:NSSelectorFromString(@"_addTouch:forDelayedDelivery:")]) return NO;
+    [event _clearTouches];
     if ([event respondsToSelector:@selector(_setHIDEvent:)]) {
         MZIOHIDEventRef he = MZCreateHIDEventForTouches(touches);
         if (he) {
@@ -132,10 +136,9 @@ static void MZDispatchTouches(NSArray<UITouch *> *touches)
             CFRelease((CFTypeRef)he);
         }
     }
-    if ([event respondsToSelector:@selector(_addTouch:forDelayedDelivery:)]) {
-        for (UITouch *t in touches) [event _addTouch:t forDelayedDelivery:NO];
-    }
+    for (UITouch *t in touches) [event _addTouch:t forDelayedDelivery:NO];
     [app sendEvent:event];
+    return YES;
 }
 
 static UITouch *MZCreateTouchAtPoint(UIWindow *window, CGPoint point)
@@ -144,7 +147,7 @@ static UITouch *MZCreateTouchAtPoint(UIWindow *window, CGPoint point)
     if (![UITouch instancesRespondToSelector:@selector(_setLocationInWindow:resetPrevious:)]) return nil;
     UITouch *touch = [[UITouch alloc] init];
     [touch setWindow:window];
-    [touch setTapCount:1];
+    if ([touch respondsToSelector:@selector(setTapCount:)]) [touch setTapCount:1];
     [touch _setLocationInWindow:point resetPrevious:YES];
     UIView *hit = [window hitTest:point withEvent:nil];
     [touch setView:hit];
@@ -154,7 +157,7 @@ static UITouch *MZCreateTouchAtPoint(UIWindow *window, CGPoint point)
     } else if ([touch respondsToSelector:@selector(_setIsTapToClick:)]) {
         [touch _setIsTapToClick:YES];
     }
-    [touch setIsTap:NO];
+    if ([touch respondsToSelector:@selector(setIsTap:)]) [touch setIsTap:NO];
     [touch setTimestamp:NSProcessInfo.processInfo.systemUptime];
     if ([touch respondsToSelector:@selector(setGestureView:)]) [touch setGestureView:hit];
     MZAttachHIDEvent(touch);
@@ -172,10 +175,12 @@ static UITouch *MZCreateTouchAtPoint(UIWindow *window, CGPoint point)
 {
     MZResolveSymbols();
     if (!gSymbolsOK) return NO;
-    if (![UIApplication instancesRespondToSelector:@selector(_touchesEvent)]) return NO;
-    if (![UIEvent instancesRespondToSelector:@selector(_clearTouches)]) return NO;
-    if (![UIEvent instancesRespondToSelector:@selector(_addTouch:forDelayedDelivery:)]) return NO;
-    if (![UIEvent instancesRespondToSelector:@selector(_setHIDEvent:)]) return NO;
+    UIApplication *app = UIApplication.sharedApplication;
+    if (!app || ![app respondsToSelector:@selector(_touchesEvent)]) return NO;
+    UIEvent *ev = [app _touchesEvent];
+    if (!ev) return NO;
+    if (![ev respondsToSelector:NSSelectorFromString(@"_clearTouches")]) return NO;
+    if (![ev respondsToSelector:NSSelectorFromString(@"_addTouch:forDelayedDelivery:")]) return NO;
     if (![UITouch instancesRespondToSelector:@selector(_setLocationInWindow:resetPrevious:)]) return NO;
     if (![UITouch instancesRespondToSelector:@selector(_setHidEvent:)]) return NO;
     return YES;
@@ -184,14 +189,57 @@ static UITouch *MZCreateTouchAtPoint(UIWindow *window, CGPoint point)
 + (NSString *)diagnostics
 {
     MZResolveSymbols();
-    return [NSString stringWithFormat:@"IOKit=%d touchesEvent=%d clearTouches=%d addTouch=%d eventHID=%d setLocation=%d setHid=%d",
+    UIApplication *app = UIApplication.sharedApplication;
+    UIEvent *ev = nil;
+    @try {
+        if (app && [app respondsToSelector:@selector(_touchesEvent)]) ev = [app _touchesEvent];
+    } @catch (NSException *e) {
+    }
+    return [NSString stringWithFormat:@"IOKit=%d evClass=%@ clearTouches=%d addTouch=%d eventHID=%d setLocation=%d setHid=%d setPhase=%d",
             gSymbolsOK ? 1 : 0,
-            [UIApplication instancesRespondToSelector:@selector(_touchesEvent)] ? 1 : 0,
-            [UIEvent instancesRespondToSelector:@selector(_clearTouches)] ? 1 : 0,
-            [UIEvent instancesRespondToSelector:@selector(_addTouch:forDelayedDelivery:)] ? 1 : 0,
-            [UIEvent instancesRespondToSelector:@selector(_setHIDEvent:)] ? 1 : 0,
+            ev ? NSStringFromClass(ev.class) : @"nil",
+            (ev && [ev respondsToSelector:NSSelectorFromString(@"_clearTouches")]) ? 1 : 0,
+            (ev && [ev respondsToSelector:NSSelectorFromString(@"_addTouch:forDelayedDelivery:")]) ? 1 : 0,
+            (ev && [ev respondsToSelector:@selector(_setHIDEvent:)]) ? 1 : 0,
             [UITouch instancesRespondToSelector:@selector(_setLocationInWindow:resetPrevious:)] ? 1 : 0,
-            [UITouch instancesRespondToSelector:@selector(_setHidEvent:)] ? 1 : 0];
+            [UITouch instancesRespondToSelector:@selector(_setHidEvent:)] ? 1 : 0,
+            [UITouch instancesRespondToSelector:@selector(setPhase:)] ? 1 : 0];
+}
+
+static void MZAppendMethodsOfClass(Class cls, NSString *filter, NSMutableString *out)
+{
+    if (!cls) return;
+    unsigned int n = 0;
+    Method *list = class_copyMethodList(cls, &n);
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (unsigned int i = 0; list && i < n; i++) {
+        NSString *nm = NSStringFromSelector(method_getName(list[i]));
+        if (filter.length == 0 || [nm rangeOfString:filter options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            [names addObject:nm];
+        }
+    }
+    if (list) free(list);
+    [names sortUsingSelector:@selector(compare:)];
+    [out appendFormat:@"== %@ (%u, '%@'): %@\n", NSStringFromClass(cls), n, filter,
+     [names componentsJoinedByString:@", "]];
+}
+
++ (NSString *)selectorDump
+{
+    NSMutableString *out = [NSMutableString string];
+    UIApplication *app = UIApplication.sharedApplication;
+    UIEvent *ev = nil;
+    @try {
+        if (app && [app respondsToSelector:@selector(_touchesEvent)]) ev = [app _touchesEvent];
+    } @catch (NSException *e) {
+    }
+    MZAppendMethodsOfClass(ev ? [ev class] : nil, @"", out);
+    MZAppendMethodsOfClass(NSClassFromString(@"UITouchesEvent"), @"", out);
+    MZAppendMethodsOfClass([UIEvent class], @"ouch", out);
+    MZAppendMethodsOfClass([UITouch class], @"", out);
+    MZAppendMethodsOfClass([UIApplication class], @"ouch", out);
+    MZAppendMethodsOfClass([UIApplication class], @"hid", out);
+    return out;
 }
 
 + (UIWindow *)gameWindow
@@ -218,30 +266,48 @@ static UITouch *MZCreateTouchAtPoint(UIWindow *window, CGPoint point)
 + (void)tapAt:(CGPoint)point completion:(void (^)(void))completion
 {
     dispatch_async(dispatch_get_main_queue(), ^{
-        UIWindow *window = [self gameWindow];
-        if (!window) {
-            MZLog(@"touch: игровое окно не найдено");
-            if (completion) completion();
-            return;
-        }
-        UITouch *touch = MZCreateTouchAtPoint(window, point);
-        if (!touch) {
-            MZLog(@"touch: нет приватного API UITouch");
-            if (completion) completion();
-            return;
-        }
-        MZDispatchTouches(@[touch]);
-
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.045 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [touch setTimestamp:NSProcessInfo.processInfo.systemUptime];
-            if ([touch respondsToSelector:@selector(_setLocationInWindow:resetPrevious:)]) {
-                [touch _setLocationInWindow:point resetPrevious:NO];
+        @try {
+            if (![self isAvailable]) {
+                MZLog(@"touch: движок недоступен (%@)", [self diagnostics]);
+                if (completion) completion();
+                return;
             }
-            [touch setPhase:UITouchPhaseEnded];
-            MZAttachHIDEvent(touch);
-            MZDispatchTouches(@[touch]);
+            UIWindow *window = [self gameWindow];
+            if (!window) {
+                MZLog(@"touch: игровое окно не найдено");
+                if (completion) completion();
+                return;
+            }
+            UITouch *touch = MZCreateTouchAtPoint(window, point);
+            if (!touch) {
+                MZLog(@"touch: не удалось создать UITouch");
+                if (completion) completion();
+                return;
+            }
+            if (!MZDispatchTouches(@[touch])) {
+                MZLog(@"touch: sendEvent недоступен");
+                if (completion) completion();
+                return;
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.045 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                @try {
+                    [touch setTimestamp:NSProcessInfo.processInfo.systemUptime];
+                    if ([touch respondsToSelector:@selector(_setLocationInWindow:resetPrevious:)]) {
+                        [touch _setLocationInWindow:point resetPrevious:NO];
+                    }
+                    [touch setPhase:UITouchPhaseEnded];
+                    MZAttachHIDEvent(touch);
+                    if (!MZDispatchTouches(@[touch])) MZLog(@"touch: sendEvent (up) недоступен");
+                } @catch (NSException *e) {
+                    MZLog(@"touch up exception: %@", e.reason);
+                }
+                if (completion) completion();
+            });
+        } @catch (NSException *e) {
+            MZLog(@"touch down exception: %@", e.reason);
             if (completion) completion();
-        });
+        }
     });
 }
 

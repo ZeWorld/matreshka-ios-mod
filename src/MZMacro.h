@@ -7,6 +7,7 @@ extern NSString *const MZMacroDidChangeNotification;
 
 @property (nonatomic, assign) double interval;   // seconds between taps
 @property (nonatomic, assign) BOOL loop;
+@property (nonatomic, assign) BOOL jitter;
 @property (nonatomic, assign, readonly) BOOL recording;
 @property (nonatomic, assign, readonly) BOOL playing;
 @property (nonatomic, assign, readonly) NSUInteger pointCount;
