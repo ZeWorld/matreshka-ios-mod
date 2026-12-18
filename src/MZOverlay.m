@@ -24,6 +24,23 @@ UIWindow *MZOverlayWindowIfCreated(void)
 
 @end
 
+/// Overlay window that lets touches fall through to the game window when they
+/// do not hit our own controls. Without this override the window itself becomes
+/// the hit-test result and swallows every touch ("screen locked").
+@interface MZOverlayWindow : UIWindow
+@end
+
+@implementation MZOverlayWindow
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event
+{
+    UIView *v = [super hitTest:point withEvent:event];
+    if (v == self) return nil;
+    return v;
+}
+
+@end
+
 @interface MZOverlayController : UIViewController <UITextFieldDelegate>
 
 @property (nonatomic, strong) UIButton *fab;
@@ -272,7 +289,7 @@ UIWindow *MZOverlayWindowIfCreated(void)
 
     // Header
     UILabel *title = [UILabel new];
-    title.text = @"Matreshka Mod 1.0";
+    title.text = @"Matreshka Mod 1.1";
     title.font = [UIFont boldSystemFontOfSize:15];
     title.textColor = UIColor.whiteColor;
     UIButton *close = [self buttonWithTitle:@"×" action:@selector(onTogglePanel)];
@@ -613,7 +630,7 @@ UIWindow *MZOverlayInstall(void)
     }
     if (!scene) return nil;
 
-    UIWindow *window = [[UIWindow alloc] initWithWindowScene:scene];
+    UIWindow *window = [[MZOverlayWindow alloc] initWithWindowScene:scene];
     window.windowLevel = UIWindowLevelAlert + 100.0;
     window.backgroundColor = UIColor.clearColor;
     window.opaque = NO;
