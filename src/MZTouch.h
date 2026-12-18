@@ -4,7 +4,7 @@
 @interface MZTouchEngine : NSObject
 
 + (BOOL)isAvailable;
-+ (NSString *)diagnostics;
++ (NSString * _Nonnull)diagnostics;
 
 /// Sends a full tap (down -> 45 ms -> up) on the main thread.
 /// completion is called on the main queue after the up event was dispatched.

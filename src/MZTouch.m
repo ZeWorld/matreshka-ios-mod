@@ -54,6 +54,8 @@ static void MZResolveSymbols(void)
 - (void)setView:(UIView *)view;
 - (void)setTapCount:(NSUInteger)tapCount;
 - (void)setIsTap:(BOOL)isTap;
+- (void)setPhase:(UITouchPhase)touchPhase;
+- (void)setTimestamp:(NSTimeInterval)timestamp;
 - (void)setGestureView:(UIView *)view;
 - (void)_setLocationInWindow:(CGPoint)location resetPrevious:(BOOL)resetPrevious;
 - (void)_setIsFirstTouchForView:(BOOL)firstTouchForView;

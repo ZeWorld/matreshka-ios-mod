@@ -47,7 +47,7 @@ UIWindow *MZOverlayWindowIfCreated(void)
 @property (nonatomic, strong) UILabel *memCountLabel;
 @property (nonatomic, strong) UITextView *memResultsView;
 @property (nonatomic, strong) UITextField *idxField;
-@property (nonatomic, strong) UITextField *newValueField;
+@property (nonatomic, strong) UITextField *writeValueField;
 @property (nonatomic, strong) UIButton *writeBtn;
 @property (nonatomic, strong) UIButton *freezeBtn;
 @property (nonatomic, strong) UIButton *unfreezeBtn;
@@ -324,7 +324,7 @@ UIWindow *MZOverlayWindowIfCreated(void)
     self.memValueField = [self fieldWithPlaceholder:@"Значение"];
     self.typeSegment = [[UISegmentedControl alloc] initWithItems:@[@"I32", @"F32", @"I64", @"F64"]];
     self.typeSegment.selectedSegmentIndex = 0;
-    self.typeSegment.apportionsSegmentWidthByContent = YES;
+    self.typeSegment.apportionsSegmentWidthsByContent = YES;
     self.typeSegment.selectedSegmentTintColor = [UIColor colorWithWhite:1 alpha:0.32];
     UIFont *segFont = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
     [self.typeSegment setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:1 alpha:0.8],
@@ -353,9 +353,9 @@ UIWindow *MZOverlayWindowIfCreated(void)
 
     self.idxField = [self fieldWithPlaceholder:@"№"];
     [self.idxField.widthAnchor constraintEqualToConstant:52].active = YES;
-    self.newValueField = [self fieldWithPlaceholder:@"Новое значение"];
+    self.writeValueField = [self fieldWithPlaceholder:@"Новое значение"];
     self.writeBtn = [self buttonWithTitle:@"Записать" action:@selector(onWrite)];
-    [stack addArrangedSubview:[self row:@[self.idxField, self.newValueField, self.writeBtn] equal:NO]];
+    [stack addArrangedSubview:[self row:@[self.idxField, self.writeValueField, self.writeBtn] equal:NO]];
 
     self.freezeBtn = [self buttonWithTitle:@"❄ Заморозить" action:@selector(onFreeze)];
     self.unfreezeBtn = [self buttonWithTitle:@"Разморозить всё" action:@selector(onUnfreezeAll)];
@@ -550,7 +550,7 @@ UIWindow *MZOverlayWindowIfCreated(void)
 - (void)onWrite
 {
     NSInteger idx = [self.idxField.text integerValue];
-    BOOL ok = [self.scanner writeText:self.newValueField.text toIndex:idx];
+    BOOL ok = [self.scanner writeText:self.writeValueField.text toIndex:idx];
     MZLog(@"память: запись №%ld → %@", (long)idx, ok ? @"ok" : @"ошибка");
     [self refreshMemory];
 }
@@ -558,7 +558,7 @@ UIWindow *MZOverlayWindowIfCreated(void)
 - (void)onFreeze
 {
     NSInteger idx = [self.idxField.text integerValue];
-    NSString *txt = [self.newValueField.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *txt = [self.writeValueField.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     BOOL ok = [self.scanner setFrozenAtIndex:idx text:(txt.length ? txt : nil) enabled:YES];
     MZLog(@"память: заморозка №%ld → %@", (long)idx, ok ? @"ok" : @"ошибка");
     [self refreshMemory];
