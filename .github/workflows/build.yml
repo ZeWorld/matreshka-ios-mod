@@ -20,8 +20,10 @@ jobs:
           echo "SDK: $SDK"
           xcodebuild -version || true
           echo '--- region symbols in SDK tbd ---'
-          for sym in _mach_vm_region _vm_region_64 _vm_region _mach_vm_region_recurse; do
-            echo -n "$sym: "; grep -c "$sym\b" "$SDK/usr/lib/system/libsystem_kernel.tbd" || true
+          ls "$SDK/usr/lib" | head -20
+          echo '--- grep symbols ---'
+          for sym in _mach_vm_region _vm_region_64 _vm_region; do
+            echo -n "$sym: "; grep -rl "$sym" "$SDK/usr/lib" 2>/dev/null | head -3 | tr '\n' ' '; echo
           done
           mkdir -p build
           xcrun --sdk iphoneos clang \
